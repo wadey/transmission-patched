@@ -16,16 +16,18 @@ env:
   REGISTRY: ghcr.io
   IMAGE_NAME: wadey/transmission-patched
   BASE_IMAGE_REPO: lscr.io/linuxserver/transmission
+  TRANSMISSION_REPO: https://github.com/transmission/transmission.git
 
 jobs:
   check:
-    name: Check for base image updates
+    name: Check for updates
     runs-on: ubuntu-latest
     permissions:
       packages: read
     outputs:
       should_build: ${{ steps.compare.outputs.should_build }}
       base_digest: ${{ steps.compare.outputs.base_digest }}
+      matrix: ${{ steps.compare.outputs.matrix }}
 
     steps:
       - name: Log in to GitHub Container Registry
@@ -36,35 +38,132 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compare base image digest
+      - name: Check base image, Transmission ref, and patch for each combo
         id: compare
         run: |
           set -euo pipefail
 
-          UPSTREAM_DIGEST=$(skopeo inspect --override-os linux --override-arch amd64 \
+          UPSTREAM_BASE_DIGEST=$(skopeo inspect --override-os linux --override-arch amd64 \
             --format '{{.Digest}}' "docker://${BASE_IMAGE_REPO}:latest")
-          echo "Upstream ${BASE_IMAGE_REPO}:latest digest: ${UPSTREAM_DIGEST}"
-          echo "base_digest=${UPSTREAM_DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "Upstream ${BASE_IMAGE_REPO}:latest digest: ${UPSTREAM_BASE_DIGEST}"
+          echo "base_digest=${UPSTREAM_BASE_DIGEST}" >> "$GITHUB_OUTPUT"
 
-          if [ "${{ github.event_name }}" != "schedule" ]; then
-            echo "Event is '${{ github.event_name }}'; forcing build."
-            echo "should_build=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          COMBOS='[
+            {
+              "tag": "bounded-endgame",
+              "transmission_ref": "main",
+              "patch_url": "https://github.com/transmission/transmission/pull/9103.diff"
+            },
+            {
+              "tag": "4.1.4-bounded-endgame",
+              "transmission_ref": "4.1.4",
+              "patch_url": "https://github.com/transmission/transmission/compare/4.1.4...wadey:transmission:bounded-endgame-4-1-4.patch"
+            }
+          ]'
 
-          SHOULD_BUILD=false
-          for TAG in bounded-endgame 4.1.4-bounded-endgame; do
-            BUILT_DIGEST=$(skopeo inspect --override-os linux --override-arch amd64 \
-              --authfile "${HOME}/.docker/config.json" \
-              --format '{{index .Labels "org.opencontainers.image.base.digest"}}' \
-              "docker://${REGISTRY}/${IMAGE_NAME}:${TAG}" 2>/dev/null || true)
-            echo "${TAG}: built=${BUILT_DIGEST:-<none>} upstream=${UPSTREAM_DIGEST}"
-            if [ "${UPSTREAM_DIGEST}" != "${BUILT_DIGEST}" ]; then
-              SHOULD_BUILD=true
+          resolve_ref_sha() {
+            local ref="$1"
+            local ls_out sha
+            ls_out=$(git ls-remote "${TRANSMISSION_REPO}" \
+              "refs/heads/${ref}" "refs/tags/${ref}" "refs/tags/${ref}^{}")
+            # Prefer peeled commit SHA for annotated tags; fall back to branch/lightweight tag SHA
+            sha=$(awk -v r="refs/tags/${ref}^{}" '$2 == r { print $1; exit }' <<< "$ls_out")
+            if [ -z "$sha" ]; then
+              sha=$(awk 'NR == 1 { print $1 }' <<< "$ls_out")
             fi
-          done
+            if [ -z "$sha" ]; then
+              echo "ERROR: Could not resolve ref '${ref}' in ${TRANSMISSION_REPO}" >&2
+              return 1
+            fi
+            echo "$sha"
+          }
 
-          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+          MATRIX_ITEMS='[]'
+
+          while IFS= read -r combo; do
+            TAG=$(jq -r '.tag' <<< "$combo")
+            REF=$(jq -r '.transmission_ref' <<< "$combo")
+            PATCH_URL=$(jq -r '.patch_url' <<< "$combo")
+
+            REF_SHA=$(resolve_ref_sha "$REF")
+
+            PATCH_TMP=$(mktemp)
+            curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH_TMP"
+            if [ ! -s "$PATCH_TMP" ]; then
+              echo "ERROR: Downloaded patch from ${PATCH_URL} is empty" >&2
+              rm -f "$PATCH_TMP"
+              exit 1
+            fi
+            PATCH_SHA256=$(sha256sum "$PATCH_TMP" | awk '{print $1}')
+            rm -f "$PATCH_TMP"
+
+            echo "::group::Check ${TAG}"
+            echo "  base_digest:      ${UPSTREAM_BASE_DIGEST}"
+            echo "  transmission_ref: ${REF} (${REF_SHA})"
+            echo "  patch_url:        ${PATCH_URL}"
+            echo "  patch_sha256:     ${PATCH_SHA256}"
+
+            NEEDS_BUILD=false
+            if [ "${{ github.event_name }}" != "schedule" ]; then
+              echo "  -> Event is '${{ github.event_name }}'; forcing build."
+              NEEDS_BUILD=true
+            else
+              INSPECT_JSON=$(skopeo inspect --override-os linux --override-arch amd64 \
+                --authfile "${HOME}/.docker/config.json" \
+                "docker://${REGISTRY}/${IMAGE_NAME}:${TAG}" 2>/dev/null || echo "{}")
+
+              BUILT_BASE=$(jq -r '.Labels["org.opencontainers.image.base.digest"] // ""' <<< "$INSPECT_JSON")
+              BUILT_REF_SHA=$(jq -r '.Labels["io.github.wadey.transmission.ref.sha"] // ""' <<< "$INSPECT_JSON")
+              BUILT_PATCH_SHA=$(jq -r '.Labels["io.github.wadey.transmission.patch.sha256"] // ""' <<< "$INSPECT_JSON")
+
+              echo "  built base:       ${BUILT_BASE:-<none>}"
+              echo "  built ref sha:    ${BUILT_REF_SHA:-<none>}"
+              echo "  built patch sha:  ${BUILT_PATCH_SHA:-<none>}"
+
+              if [ "$UPSTREAM_BASE_DIGEST" != "$BUILT_BASE" ]; then
+                echo "  -> Base image digest changed."
+                NEEDS_BUILD=true
+              fi
+              if [ "$REF_SHA" != "$BUILT_REF_SHA" ]; then
+                echo "  -> Transmission ref SHA changed."
+                NEEDS_BUILD=true
+              fi
+              if [ "$PATCH_SHA256" != "$BUILT_PATCH_SHA" ]; then
+                echo "  -> Patch SHA256 changed."
+                NEEDS_BUILD=true
+              fi
+              if [ "$NEEDS_BUILD" = "false" ]; then
+                echo "  -> Up to date; skipping."
+              fi
+            fi
+            echo "::endgroup::"
+
+            if [ "$NEEDS_BUILD" = "true" ]; then
+              MATRIX_ITEMS=$(jq -c \
+                --arg tag "$TAG" \
+                --arg transmission_ref "$REF" \
+                --arg transmission_sha "$REF_SHA" \
+                --arg patch_url "$PATCH_URL" \
+                --arg patch_sha256 "$PATCH_SHA256" \
+                '. + [{
+                  tag: $tag,
+                  transmission_ref: $transmission_ref,
+                  transmission_sha: $transmission_sha,
+                  patch_url: $patch_url,
+                  patch_sha256: $patch_sha256
+                }]' <<< "$MATRIX_ITEMS")
+            fi
+          done < <(jq -c '.[]' <<< "$COMBOS")
+
+          COUNT=$(jq 'length' <<< "$MATRIX_ITEMS")
+          if [ "$COUNT" -gt 0 ]; then
+            MATRIX_JSON=$(jq -c --argjson include "$MATRIX_ITEMS" '{include: $include}' <<< '{}')
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "matrix=${MATRIX_JSON}" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[]}' >> "$GITHUB_OUTPUT"
+          fi
 
   build-and-push:
     name: Build ${{ matrix.tag }}
@@ -77,15 +176,7 @@ jobs:
 
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - tag: bounded-endgame
-            build-args: |
-              PATCH_URL=https://github.com/transmission/transmission/pull/9103.diff
-          - tag: 4.1.4-bounded-endgame
-            build-args: |
-              TRANSMISSION_REF=4.1.4
-              PATCH_URL=https://github.com/transmission/transmission/compare/4.1.4...wadey:transmission:bounded-endgame-4-1-4.patch
+      matrix: ${{ fromJson(needs.check.outputs.matrix) }}
 
     steps:
       - name: Checkout repository
@@ -121,6 +212,11 @@ jobs:
             ${{ steps.meta.outputs.labels }}
             org.opencontainers.image.base.name=${{ env.BASE_IMAGE_REPO }}:latest
             org.opencontainers.image.base.digest=${{ needs.check.outputs.base_digest }}
+            io.github.wadey.transmission.ref=${{ matrix.transmission_ref }}
+            io.github.wadey.transmission.ref.sha=${{ matrix.transmission_sha }}
+            io.github.wadey.transmission.patch.url=${{ matrix.patch_url }}
+            io.github.wadey.transmission.patch.sha256=${{ matrix.patch_sha256 }}
           build-args: |
             BASE_IMAGE=${{ env.BASE_IMAGE_REPO }}@${{ needs.check.outputs.base_digest }}
-            ${{ matrix.build-args }}
+            TRANSMISSION_REF=${{ matrix.transmission_ref }}
+            PATCH_URL=${{ matrix.patch_url }}
