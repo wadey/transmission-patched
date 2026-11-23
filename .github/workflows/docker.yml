@@ -27,6 +27,7 @@ jobs:
     outputs:
       should_build: ${{ steps.compare.outputs.should_build }}
       base_digest: ${{ steps.compare.outputs.base_digest }}
+      tags: ${{ steps.compare.outputs.tags }}
       matrix: ${{ steps.compare.outputs.matrix }}
 
     steps:
@@ -43,9 +44,12 @@ jobs:
         run: |
           set -euo pipefail
 
-          UPSTREAM_BASE_DIGEST=$(skopeo inspect --override-os linux --override-arch amd64 \
-            --format '{{.Digest}}' "docker://${BASE_IMAGE_REPO}:latest")
-          echo "Upstream ${BASE_IMAGE_REPO}:latest digest: ${UPSTREAM_BASE_DIGEST}"
+          # Resolve the multi-arch manifest list digest of the upstream base image
+          MANIFEST_TMP=$(mktemp)
+          skopeo inspect --raw "docker://${BASE_IMAGE_REPO}:latest" > "$MANIFEST_TMP"
+          UPSTREAM_BASE_DIGEST="sha256:$(sha256sum "$MANIFEST_TMP" | awk '{print $1}')"
+          rm -f "$MANIFEST_TMP"
+          echo "Upstream ${BASE_IMAGE_REPO}:latest index digest: ${UPSTREAM_BASE_DIGEST}"
           echo "base_digest=${UPSTREAM_BASE_DIGEST}" >> "$GITHUB_OUTPUT"
 
           COMBOS='[
@@ -59,6 +63,11 @@ jobs:
               "transmission_ref": "4.1.4",
               "patch_url": "https://github.com/transmission/transmission/compare/4.1.4...wadey:transmission:bounded-endgame-4-1-4.patch"
             }
+          ]'
+
+          PLATFORMS='[
+            {"platform": "linux/amd64", "arch": "amd64", "runner": "ubuntu-latest"},
+            {"platform": "linux/arm64", "arch": "arm64", "runner": "ubuntu-24.04-arm"}
           ]'
 
           resolve_ref_sha() {
@@ -78,6 +87,7 @@ jobs:
             echo "$sha"
           }
 
+          TAGS_TO_BUILD='[]'
           MATRIX_ITEMS='[]'
 
           while IFS= read -r combo; do
@@ -108,54 +118,60 @@ jobs:
               echo "  -> Event is '${{ github.event_name }}'; forcing build."
               NEEDS_BUILD=true
             else
-              INSPECT_JSON=$(skopeo inspect --override-os linux --override-arch amd64 \
-                --authfile "${HOME}/.docker/config.json" \
-                "docker://${REGISTRY}/${IMAGE_NAME}:${TAG}" 2>/dev/null || echo "{}")
+              for ARCH in amd64 arm64; do
+                INSPECT_JSON=$(skopeo inspect --override-os linux --override-arch "${ARCH}" \
+                  --authfile "${HOME}/.docker/config.json" \
+                  "docker://${REGISTRY}/${IMAGE_NAME}:${TAG}" 2>/dev/null || echo "{}")
 
-              BUILT_BASE=$(jq -r '.Labels["org.opencontainers.image.base.digest"] // ""' <<< "$INSPECT_JSON")
-              BUILT_REF_SHA=$(jq -r '.Labels["io.github.wadey.transmission.ref.sha"] // ""' <<< "$INSPECT_JSON")
-              BUILT_PATCH_SHA=$(jq -r '.Labels["io.github.wadey.transmission.patch.sha256"] // ""' <<< "$INSPECT_JSON")
+                BUILT_BASE=$(jq -r '.Labels["org.opencontainers.image.base.digest"] // ""' <<< "$INSPECT_JSON")
+                BUILT_REF_SHA=$(jq -r '.Labels["io.github.wadey.transmission.ref.sha"] // ""' <<< "$INSPECT_JSON")
+                BUILT_PATCH_SHA=$(jq -r '.Labels["io.github.wadey.transmission.patch.sha256"] // ""' <<< "$INSPECT_JSON")
 
-              echo "  built base:       ${BUILT_BASE:-<none>}"
-              echo "  built ref sha:    ${BUILT_REF_SHA:-<none>}"
-              echo "  built patch sha:  ${BUILT_PATCH_SHA:-<none>}"
+                echo "  [${ARCH}] built base:      ${BUILT_BASE:-<none>}"
+                echo "  [${ARCH}] built ref sha:   ${BUILT_REF_SHA:-<none>}"
+                echo "  [${ARCH}] built patch sha: ${BUILT_PATCH_SHA:-<none>}"
 
-              if [ "$UPSTREAM_BASE_DIGEST" != "$BUILT_BASE" ]; then
-                echo "  -> Base image digest changed."
-                NEEDS_BUILD=true
-              fi
-              if [ "$REF_SHA" != "$BUILT_REF_SHA" ]; then
-                echo "  -> Transmission ref SHA changed."
-                NEEDS_BUILD=true
-              fi
-              if [ "$PATCH_SHA256" != "$BUILT_PATCH_SHA" ]; then
-                echo "  -> Patch SHA256 changed."
-                NEEDS_BUILD=true
-              fi
+                if [ "$UPSTREAM_BASE_DIGEST" != "$BUILT_BASE" ]; then
+                  echo "  -> [${ARCH}] Base image digest changed or arch missing."
+                  NEEDS_BUILD=true
+                fi
+                if [ "$REF_SHA" != "$BUILT_REF_SHA" ]; then
+                  echo "  -> [${ARCH}] Transmission ref SHA changed."
+                  NEEDS_BUILD=true
+                fi
+                if [ "$PATCH_SHA256" != "$BUILT_PATCH_SHA" ]; then
+                  echo "  -> [${ARCH}] Patch SHA256 changed."
+                  NEEDS_BUILD=true
+                fi
+              done
+
               if [ "$NEEDS_BUILD" = "false" ]; then
-                echo "  -> Up to date; skipping."
+                echo "  -> Up to date on all architectures; skipping."
               fi
             fi
             echo "::endgroup::"
 
             if [ "$NEEDS_BUILD" = "true" ]; then
+              TAGS_TO_BUILD=$(jq -c --arg tag "$TAG" '. + [$tag]' <<< "$TAGS_TO_BUILD")
               MATRIX_ITEMS=$(jq -c \
                 --arg tag "$TAG" \
                 --arg transmission_ref "$REF" \
                 --arg transmission_sha "$REF_SHA" \
                 --arg patch_url "$PATCH_URL" \
                 --arg patch_sha256 "$PATCH_SHA256" \
-                '. + [{
+                --argjson platforms "$PLATFORMS" \
+                '. + ($platforms | map(. + {
                   tag: $tag,
                   transmission_ref: $transmission_ref,
                   transmission_sha: $transmission_sha,
                   patch_url: $patch_url,
                   patch_sha256: $patch_sha256
-                }]' <<< "$MATRIX_ITEMS")
+                }))' <<< "$MATRIX_ITEMS")
             fi
           done < <(jq -c '.[]' <<< "$COMBOS")
 
           COUNT=$(jq 'length' <<< "$MATRIX_ITEMS")
+          echo "tags=${TAGS_TO_BUILD}" >> "$GITHUB_OUTPUT"
           if [ "$COUNT" -gt 0 ]; then
             MATRIX_JSON=$(jq -c --argjson include "$MATRIX_ITEMS" '{include: $include}' <<< '{}')
             echo "should_build=true" >> "$GITHUB_OUTPUT"
@@ -165,11 +181,11 @@ jobs:
             echo 'matrix={"include":[]}' >> "$GITHUB_OUTPUT"
           fi
 
-  build-and-push:
-    name: Build ${{ matrix.tag }}
+  build:
+    name: Build ${{ matrix.tag }} (${{ matrix.arch }})
     needs: check
     if: needs.check.outputs.should_build == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
@@ -201,13 +217,13 @@ jobs:
           tags: |
             type=raw,value=${{ matrix.tag }}
 
-      - name: Build and push Docker image
+      - name: Build and push by digest
+        id: build
         uses: docker/build-push-action@v7
         with:
           context: .
           pull: true
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ matrix.platform }}
           labels: |
             ${{ steps.meta.outputs.labels }}
             org.opencontainers.image.base.name=${{ env.BASE_IMAGE_REPO }}:latest
@@ -220,3 +236,77 @@ jobs:
             BASE_IMAGE=${{ env.BASE_IMAGE_REPO }}@${{ needs.check.outputs.base_digest }}
             TRANSMISSION_REF=${{ matrix.transmission_ref }}
             PATCH_URL=${{ matrix.patch_url }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=${{ github.event_name != 'pull_request' }}
+
+      - name: Export image digest
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p "${{ runner.temp }}/digests/${{ matrix.tag }}"
+          printf '%s\n' "${{ steps.build.outputs.digest }}" > "${{ runner.temp }}/digests/${{ matrix.tag }}/${{ matrix.arch }}"
+
+      - name: Upload digest artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.tag }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Merge multi-arch manifests
+    needs: [check, build]
+    if: always() && needs.check.outputs.should_build == 'true' && github.event_name != 'pull_request' && needs.build.result != 'cancelled'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Download digest artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - name: Create and push multi-arch manifests
+        env:
+          TAGS_JSON: ${{ needs.check.outputs.tags }}
+        run: |
+          set -euo pipefail
+
+          DIGEST_DIR="${{ runner.temp }}/digests"
+          IMAGE="${REGISTRY}/${IMAGE_NAME}"
+
+          while IFS= read -r TAG; do
+            AMD64_FILE="${DIGEST_DIR}/${TAG}/amd64"
+            ARM64_FILE="${DIGEST_DIR}/${TAG}/arm64"
+
+            if [ ! -f "$AMD64_FILE" ] || [ ! -f "$ARM64_FILE" ]; then
+              echo "::warning::Skipping manifest merge for ${TAG}: one or more platform builds did not succeed."
+              continue
+            fi
+
+            AMD64_DIGEST=$(cat "$AMD64_FILE")
+            ARM64_DIGEST=$(cat "$ARM64_FILE")
+            echo "Merging ${IMAGE}:${TAG} -> amd64=${AMD64_DIGEST}, arm64=${ARM64_DIGEST}"
+
+            docker buildx imagetools create \
+              -t "${IMAGE}:${TAG}" \
+              --annotation "index:org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+              "${IMAGE}@${AMD64_DIGEST}" \
+              "${IMAGE}@${ARM64_DIGEST}"
+
+            docker buildx imagetools inspect "${IMAGE}:${TAG}"
+          done < <(jq -r '.[]' <<< "$TAGS_JSON")
