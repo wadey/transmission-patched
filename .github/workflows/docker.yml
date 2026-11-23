@@ -85,7 +85,7 @@ jobs:
           - tag: 4.1.4-bounded-endgame
             build-args: |
               TRANSMISSION_REF=4.1.4
-              PATCH_URL=https://github.com/wadey/transmission/commit/bounded-endgame-4-1-4.patch
+              PATCH_URL=https://github.com/transmission/transmission/compare/4.1.4...wadey:transmission:bounded-endgame-4-1-4.patch
 
     steps:
       - name: Checkout repository
