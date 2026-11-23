@@ -7,15 +7,69 @@ on:
   pull_request:
     branches:
       - main
+  schedule:
+    # Run nightly at 03:17 UTC
+    - cron: "17 3 * * *"
   workflow_dispatch:
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: wadey/transmission-patched
+  BASE_IMAGE_REPO: lscr.io/linuxserver/transmission
 
 jobs:
+  check:
+    name: Check for base image updates
+    runs-on: ubuntu-latest
+    permissions:
+      packages: read
+    outputs:
+      should_build: ${{ steps.compare.outputs.should_build }}
+      base_digest: ${{ steps.compare.outputs.base_digest }}
+
+    steps:
+      - name: Log in to GitHub Container Registry
+        if: github.event_name == 'schedule'
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compare base image digest
+        id: compare
+        run: |
+          set -euo pipefail
+
+          UPSTREAM_DIGEST=$(skopeo inspect --override-os linux --override-arch amd64 \
+            --format '{{.Digest}}' "docker://${BASE_IMAGE_REPO}:latest")
+          echo "Upstream ${BASE_IMAGE_REPO}:latest digest: ${UPSTREAM_DIGEST}"
+          echo "base_digest=${UPSTREAM_DIGEST}" >> "$GITHUB_OUTPUT"
+
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "Event is '${{ github.event_name }}'; forcing build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          SHOULD_BUILD=false
+          for TAG in bounded-endgame 4.1.4-bounded-endgame; do
+            BUILT_DIGEST=$(skopeo inspect --override-os linux --override-arch amd64 \
+              --authfile "${HOME}/.docker/config.json" \
+              --format '{{index .Labels "org.opencontainers.image.base.digest"}}' \
+              "docker://${REGISTRY}/${IMAGE_NAME}:${TAG}" 2>/dev/null || true)
+            echo "${TAG}: built=${BUILT_DIGEST:-<none>} upstream=${UPSTREAM_DIGEST}"
+            if [ "${UPSTREAM_DIGEST}" != "${BUILT_DIGEST}" ]; then
+              SHOULD_BUILD=true
+            fi
+          done
+
+          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+
   build-and-push:
     name: Build ${{ matrix.tag }}
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -63,5 +117,10 @@ jobs:
           pull: true
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: ${{ matrix.build-args }}
+          labels: |
+            ${{ steps.meta.outputs.labels }}
+            org.opencontainers.image.base.name=${{ env.BASE_IMAGE_REPO }}:latest
+            org.opencontainers.image.base.digest=${{ needs.check.outputs.base_digest }}
+          build-args: |
+            BASE_IMAGE=${{ env.BASE_IMAGE_REPO }}@${{ needs.check.outputs.base_digest }}
+            ${{ matrix.build-args }}
