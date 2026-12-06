@@ -41,6 +41,8 @@ jobs:
 
       - name: Check base image, Transmission ref, and patch for each combo
         id: compare
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
 
@@ -87,6 +89,30 @@ jobs:
             echo "$sha"
           }
 
+          check_pr_open() {
+            local patch_url="$1"
+            if [[ "$patch_url" =~ ^https://github\.com/([^/]+)/([^/]+)/pull/([0-9]+)\.(diff|patch)$ ]]; then
+              local owner="${BASH_REMATCH[1]}"
+              local repo="${BASH_REMATCH[2]}"
+              local pr_num="${BASH_REMATCH[3]}"
+              local pr_json pr_state pr_merged
+              pr_json=$(curl -fsSL --retry 3 --retry-delay 2 \
+                -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${owner}/${repo}/pulls/${pr_num}")
+              pr_state=$(jq -r '.state // ""' <<< "$pr_json")
+              pr_merged=$(jq -r '.merged // false' <<< "$pr_json")
+              if [ "$pr_merged" = "true" ]; then
+                echo "::error::PR ${owner}/${repo}#${pr_num} has been merged; update or remove this patched build." >&2
+                return 1
+              elif [ "$pr_state" != "open" ]; then
+                echo "::error::PR ${owner}/${repo}#${pr_num} is ${pr_state:-unknown} (not open); update or remove this patched build." >&2
+                return 1
+              fi
+              echo "PR ${owner}/${repo}#${pr_num} is open."
+            fi
+          }
+
           TAGS_TO_BUILD='[]'
           MATRIX_ITEMS='[]'
 
@@ -94,6 +120,8 @@ jobs:
             TAG=$(jq -r '.tag' <<< "$combo")
             REF=$(jq -r '.transmission_ref' <<< "$combo")
             PATCH_URL=$(jq -r '.patch_url' <<< "$combo")
+
+            check_pr_open "$PATCH_URL"
 
             REF_SHA=$(resolve_ref_sha "$REF")
 
